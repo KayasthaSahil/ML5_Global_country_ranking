@@ -1,12 +1,14 @@
-import numpy as np
+import joblib
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from sklearn.cluster import KMeans
-from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
 
 st.set_page_config(page_title="Volatility Fingerprinting & Country Archetypes", layout="wide")
+
+
+@st.cache_resource
+def load_model():
+    return joblib.load("model.pkl")
 
 
 @st.cache_data
@@ -17,63 +19,39 @@ def load_data():
 
 
 @st.cache_data
-def compute_volatility(df, n_clusters):
-    rank_cols = [c for c in df.columns if c.endswith("Rank")]
+def score_countries(df, _model):
+    rank_cols = _model["rank_cols"]
 
+    # same feature engineering used to train the model: mean absolute year-over-year change
     yearly_change = df.groupby("Country")[rank_cols].diff().abs()
     yearly_change["Country"] = df["Country"]
     volatility = yearly_change.groupby("Country")[rank_cols].mean()
     volatility.columns = [c.replace("_Rank", "_Volatility") for c in volatility.columns]
 
-    scaler = StandardScaler()
-    scaled = scaler.fit_transform(volatility)
-
-    kmeans = KMeans(n_clusters=n_clusters, random_state=0, n_init=10)
-    volatility["Cluster"] = kmeans.fit_predict(scaled)
-
-    pca = PCA(n_components=2, random_state=0)
-    coords = pca.fit_transform(scaled)
+    scaled = _model["scaler"].transform(volatility)
+    volatility["Cluster"] = _model["kmeans"].predict(scaled)
+    coords = _model["pca"].transform(scaled)
     volatility["PC1"], volatility["PC2"] = coords[:, 0], coords[:, 1]
+    volatility["Archetype"] = volatility["Cluster"].map(_model["archetype_names"])
 
     profile = volatility.groupby("Cluster")[
         [c for c in volatility.columns if c.endswith("Volatility")]
     ].mean()
 
-    def name_archetypes(profile):
-        total = profile.sum(axis=1)
-        gini_share = profile["Gini_Volatility"] / total
-
-        names = pd.Series(index=profile.index, dtype=object)
-        frozen_id = total.idxmin()
-        overhaul_id = total.idxmax()
-        names[frozen_id] = "Frozen"
-        names[overhaul_id] = "Systemic overhaul"
-
-        remaining = [c for c in profile.index if c not in (frozen_id, overhaul_id)]
-        if remaining:
-            gini_driven_id = gini_share[remaining].idxmax()
-            names[gini_driven_id] = "Erratic (Gini-driven)"
-            for c in remaining:
-                if c != gini_driven_id:
-                    names[c] = "Gradual mover"
-        return names
-
-    archetype_names = name_archetypes(profile)
-    volatility["Archetype"] = volatility["Cluster"].map(archetype_names)
-
-    return volatility, profile, rank_cols
+    return volatility, profile
 
 
+model = load_model()
 df = load_data()
+volatility, profile = score_countries(df, model)
+rank_cols = model["rank_cols"]
 
 st.title("Volatility Fingerprinting & Country Archetypes")
 st.caption(
     "Clusters countries by how erratically their global rankings move year-to-year "
-    "(2000-2026), not by their absolute rank."
+    "(2000-2026), not by their absolute rank. Archetypes come from a model trained "
+    "in the companion notebook (model.pkl)."
 )
-
-n_clusters = st.sidebar.slider("Number of archetypes (clusters)", 2, 6, 4)
-volatility, profile, rank_cols = compute_volatility(df, n_clusters)
 
 archetype_filter = st.sidebar.multiselect(
     "Filter by archetype", volatility["Archetype"].unique(), default=list(volatility["Archetype"].unique())
